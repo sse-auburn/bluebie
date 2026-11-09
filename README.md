@@ -1,1 +1,1 @@
-Official GitHub Repo to deplot Blueberry Yield Analyzer app
+Official GitHub Repo to deploy Blueberry Yield Analyzer app
