@@ -5,7 +5,7 @@ ultralytics==8.4.164
 opencv-python-headless==5.0.0.93
 numpy==2.5.3
 pandas==3.0.6
-openpyxl>=3.1
+openpyxl>=3.1.5
 Pillow
 
 # Accounts / database
