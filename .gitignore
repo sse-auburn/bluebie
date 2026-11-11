@@ -3,17 +3,19 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+.pytest_cache/
+.ruff_cache/
 
 # Local config / secrets
 .env
 .streamlit/secrets.toml
 
-# Server-side runtime data (user list mounted into the container)
-data/
+# Database backups and user lists (contain personal data)
+backups/
+*.xlsx
 
 # Editors / OS
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
-~$*.xlsx

@@ -4,11 +4,15 @@
 venv
 __pycache__
 *.pyc
+.pytest_cache
+.ruff_cache
 .env
 .env.*
 deploy
-data
-users.xlsx
+tests
+backups
+*.xlsx
 *.md
 !models/README.md
 .streamlit/secrets.toml
+docker-compose*.yml

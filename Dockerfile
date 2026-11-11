@@ -25,7 +25,9 @@ RUN pip install -r requirements.txt
 
 COPY .streamlit ./.streamlit
 COPY models ./models
-COPY app.py .
+COPY bluebie ./bluebie
+COPY views ./views
+COPY app.py manage.py ./
 
 RUN useradd --create-home --uid 1000 appuser && chown -R appuser /app
 USER appuser

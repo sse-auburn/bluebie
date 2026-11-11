@@ -1,26 +1,58 @@
+# One stack = MySQL + app. Each environment (staging / production) runs its own
+# stack with its own .env, database volume and port. See README.
+
+name: ${COMPOSE_PROJECT_NAME:-bluebie}
+
 services:
+  db:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-bluebie}
+      MYSQL_USER: ${MYSQL_USER:-bluebie}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD in .env}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+    volumes:
+      - db_data:/var/lib/mysql
+    # No ports: MySQL is reachable only by the app on the internal network.
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
   app:
     build: .
-    image: bluebie-yield-app:latest
-    container_name: bluebie-yield-app
+    image: bluebie-yield-app:${APP_ENV:-local}
     restart: unless-stopped
-    env_file: .env
+    depends_on:
+      db:
+        condition: service_healthy
     environment:
-      USERS_FILE: /data/users.xlsx
-    volumes:
-      # The user list lives on the server, outside git and outside the image.
-      # Edit ./data/users.xlsx on the server; changes apply at the next sign-in.
-      - ./data:/data:ro
+      APP_ENV: ${APP_ENV:-local}
+      DB_HOST: db
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-bluebie}
+      MYSQL_USER: ${MYSQL_USER:-bluebie}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      TORCH_THREADS: ${TORCH_THREADS:-0}
+      SESSION_IDLE_MINUTES: ${SESSION_IDLE_MINUTES:-60}
     ports:
-      # Bound to localhost only: the public entry point is the reverse proxy
-      # (nginx) in front of it, which handles HTTPS.
+      # Localhost only: the public entry point is nginx (HTTPS) in front of it.
       - "127.0.0.1:${APP_PORT:-8501}:8501"
     deploy:
       resources:
         limits:
           memory: ${MEMORY_LIMIT:-6g}
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "5"
+    logging: *logging
+
+volumes:
+  db_data:

@@ -1,0 +1,9 @@
+# Local development only: exposes MySQL on localhost:3306 so you can run
+# `streamlit run app.py` from a virtualenv against the Docker database.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d db
+
+services:
+  db:
+    ports:
+      - "127.0.0.1:${DB_PORT:-3306}:3306"
