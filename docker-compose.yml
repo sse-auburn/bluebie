@@ -31,7 +31,11 @@ services:
         max-file: "5"
 
   app:
-    build: .
+    build:
+      context: .
+      args:
+        # deploys set this to the git commit: APP_VERSION=$(git describe --tags --always)
+        APP_VERSION: ${APP_VERSION:-dev}
     image: bluebie-yield-app:${APP_ENV:-local}
     restart: unless-stopped
     depends_on:
@@ -45,6 +49,11 @@ services:
       MYSQL_PASSWORD: ${MYSQL_PASSWORD}
       TORCH_THREADS: ${TORCH_THREADS:-0}
       SESSION_IDLE_MINUTES: ${SESSION_IDLE_MINUTES:-60}
+      REMEMBER_DAYS: ${REMEMBER_DAYS:-30}
+      MAX_BATCH_FILES: ${MAX_BATCH_FILES:-20}
+      ORG_NAME: ${ORG_NAME:-Auburn University}
+      CONTACT_EMAIL: ${CONTACT_EMAIL:-}
+      SENTRY_DSN: ${SENTRY_DSN:-}
     ports:
       # Localhost only: the public entry point is nginx (HTTPS) in front of it.
       - "127.0.0.1:${APP_PORT:-8501}:8501"
