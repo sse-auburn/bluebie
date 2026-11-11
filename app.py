@@ -2,6 +2,8 @@ import os
 import io
 import math
 import base64
+import logging
+import threading
 import zipfile
 import cv2
 import torch
@@ -12,6 +14,12 @@ import streamlit.components.v1 as components
 
 from PIL import Image, ImageOps
 from ultralytics import YOLO
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+log = logging.getLogger("blueberry")
 
 st.set_page_config(
     page_title="Blueberry Detection and Maturity Assessment",
@@ -32,9 +40,10 @@ LABEL_COLORS_BGR = {0: (0, 255, 0), 1: (0, 0, 255)}  # BGR: green, red
 # ============================================================
 # Excel file with a column named "users" (one username / email per row).
 # Edit this file any time - changes are picked up at the next sign-in.
-USERS_FILE = os.path.join(BASE_DIR, "users.xlsx")
+# On the server these are set through environment variables (see .env.example).
+USERS_FILE = os.environ.get("USERS_FILE", os.path.join(BASE_DIR, "users.xlsx"))
 USERS_COLUMN = "users"
-ADMIN_EMAIL = "szr0099@auburn.edu"
+ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "szr0099@auburn.edu")
 
 # ============================================================
 # MODEL PATHS
@@ -69,7 +78,14 @@ RESIZE_SCALE = 1.0
 # ============================================================
 DEVICE = torch.device("cpu")
 
-torch.set_num_threads(max(1, os.cpu_count() or 1))
+# CPU threads used by PyTorch. Defaults to all cores; set TORCH_THREADS to
+# leave room for other services on a shared server.
+TORCH_THREADS = int(os.environ.get("TORCH_THREADS", "0")) or (os.cpu_count() or 1)
+torch.set_num_threads(max(1, TORCH_THREADS))
+
+# Refuse absurdly large images (decompression-bomb guard). 150 MP covers any
+# normal camera / drone photo.
+Image.MAX_IMAGE_PIXELS = int(os.environ.get("MAX_IMAGE_PIXELS", 150_000_000))
 
 # ============================================================
 # CUSTOM CSS
@@ -186,16 +202,18 @@ def login_gate():
                 )
                 st.stop()
 
-            except Exception as e:
+            except Exception:
+                log.exception("Could not read user list %s", USERS_FILE)
                 st.error("Could not read the user list.")
-                st.exception(e)
                 st.stop()
 
             if name and name in allowed:
+                log.info("Sign-in: %s", name)
                 st.session_state["auth_user"] = name
                 st.rerun()
 
             else:
+                log.warning("Denied sign-in attempt: %r", name[:100])
                 st.error(
                     "Access denied. This username is not authorised. "
                     f"Please email {ADMIN_EMAIL} to request access."
@@ -234,6 +252,17 @@ def load_yolo_model():
         return YOLO(YOLO_OPENVINO_DIR, task="detect"), True
 
     return YOLO(YOLO_MODEL_PATH), False
+
+@st.cache_resource
+def inference_lock():
+    """
+    One process-wide lock shared by all sessions. The model already uses
+    every CPU core, so running two analyses at once only makes both slower
+    (and the shared YOLO object is not guaranteed thread-safe). Other users
+    simply wait their turn.
+    """
+
+    return threading.Lock()
 
 # ============================================================
 # YOLO DETECTION (runs once per image, at a low confidence floor)
@@ -715,10 +744,13 @@ else:
             pil = Image.open(io.BytesIO(uploaded_file.getvalue()))
             pil = ImageOps.exif_transpose(pil).convert("RGB")
             st.session_state["src_pil"] = pil
-        except Exception as e:
+        except Image.DecompressionBombError:
+            st.session_state.pop("src_pil", None)
+            st.error("This image is too large to analyse. Please upload a smaller image.")
+        except Exception:
+            log.exception("Could not decode upload %r", uploaded_file.name)
             st.session_state.pop("src_pil", None)
             st.error("Could not read uploaded image.")
-            st.exception(e)
 
     src_pil = st.session_state.get("src_pil")
 
@@ -745,11 +777,20 @@ else:
 
             original_bgr = resize_for_analysis(pil_to_bgr(src_pil))
 
-            with st.spinner(
-                "Detecting immature and mature blueberries "
-            ):
+            lock = inference_lock()
 
-                raw = detect_raw(original_bgr, yolo_model, is_ov)
+            if not lock.acquire(blocking=False):
+                with st.spinner("Another analysis is running - waiting for your turn..."):
+                    lock.acquire()
+
+            try:
+                with st.spinner(
+                    "Detecting immature and mature blueberries "
+                ):
+
+                    raw = detect_raw(original_bgr, yolo_model, is_ov)
+            finally:
+                lock.release()
 
             with st.spinner("Preparing viewer..."):
 
@@ -766,11 +807,11 @@ else:
                 "raw": raw,
             }
 
-        except Exception as e:
+        except Exception:
+
+            log.exception("Analysis failed for %r", uploaded_file.name)
 
             st.error("An error occurred during image analysis.")
-
-            st.exception(e)
 
     detection = st.session_state.get("detection")
 
