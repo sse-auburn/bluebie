@@ -208,19 +208,30 @@ Runs on every PR and push to `staging` or `master`:
 
 ### Auto-deploy (`.github/workflows/deploy.yml`)
 
-After CI passes on a push, it SSHes into the right server, then runs `git pull` and `docker compose up -d --build`. It's off until you set it up:
+After CI passes on a push, the deploy job runs on a **self-hosted runner on the server**. It does a `git pull` in the stack folder, then `docker compose up -d --build`, then a health check. The server is behind the campus NAT, so the runner connects *out* to GitHub. No inbound SSH or ports are needed. CI itself still runs on GitHub's machines; only the deploy job uses the runner.
 
-1. On each server, create a deploy key. The deploy user must be in the `docker` group and own the stack folder.
+| Branch | Environment | Stack folder | App port | nginx |
+|---|---|---|---|---|
+| `master` | production | `/opt/bluebie-production` | 8501 | 443 |
+| `staging` | staging | `/opt/bluebie-staging` | 8502 | 8443 (until it has its own hostname) |
+
+How it is set up (already done on the current server; repeat on a new one):
+
+1. Create a `deploy` user in the `docker` group. It owns both stack folders, with group `deploy` shared with admins (`chmod -R g+rwX`, `.env` mode 640).
+2. Install the [Actions runner](https://github.com/actions/runner/releases) in `/home/deploy/actions-runner` as `deploy`:
    ```bash
-   ssh-keygen -t ed25519 -f deploy_key -N ""
-   cat deploy_key.pub >> ~/.ssh/authorized_keys
+   # token: gh api -X POST repos/sse-auburn/bluebie/actions/runners/registration-token --jq .token
+   ./config.sh --unattended --url https://github.com/sse-auburn/bluebie --token TOKEN \
+     --name $(hostname) --labels bluebie-deploy
+   sudo ./svc.sh install deploy && sudo ./svc.sh start
    ```
-2. In GitHub, go to Settings → Environments and create **staging** and **production**. Give each these secrets:
-   - `SSH_HOST`, `SSH_USER`, `DEPLOY_PATH` (e.g. `/opt/bluebie-production`)
-   - `SSH_PRIVATE_KEY` (the contents of `deploy_key`)
-   - `SSH_KNOWN_HOSTS` (the output of `ssh-keyscan YOUR.SERVER`)
-3. Optional: on **production**, add Required reviewers so every release needs approval.
-4. Under Settings → Secrets and variables → Actions → Variables, add `DEPLOY_ENABLED` = `true`.
+3. In GitHub, go to Settings → Environments and create **staging** and **production**. Give each the variable `DEPLOY_PATH` (e.g. `/opt/bluebie-production`).
+4. Optional: on **production**, add Required reviewers so every release needs approval.
+5. Under Settings → Secrets and variables → Actions → Variables, add `DEPLOY_ENABLED` = `true`.
+
+The `deploy` user is in the `docker` group, which is root-equivalent on the server. Keep the repo private, and only let trusted people push to `staging` and `master`.
+
+Runner status: `sudo /home/deploy/actions-runner/svc.sh status`, or Settings → Actions → Runners in GitHub.
 
 ### Branch protection (recommended)
 
