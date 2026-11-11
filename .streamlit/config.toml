@@ -1,0 +1,20 @@
+[server]
+headless = true
+port = 8501
+# Max upload size in MB (phone/drone photos are usually < 30 MB)
+maxUploadSize = 50
+enableXsrfProtection = true
+fileWatcherType = "none"
+runOnSave = false
+
+[browser]
+gatherUsageStats = false
+
+[client]
+# Never show Python stack traces to end users
+showErrorDetails = false
+# Hide the developer / "Deploy" menu entries
+toolbarMode = "minimal"
+
+[logger]
+level = "info"
