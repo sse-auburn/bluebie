@@ -1,0 +1,5 @@
+# Lightweight deps for unit tests and linting (no torch needed)
+SQLAlchemy==2.1.8
+argon2-cffi==25.1.0
+pytest
+ruff

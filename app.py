@@ -1,909 +1,194 @@
-import os
-import io
-import math
-import base64
-import logging
-import threading
-import zipfile
-import cv2
-import torch
-import numpy as np
-import pandas as pd
-import streamlit as st
-import streamlit.components.v1 as components
+"""Entry point: database setup, sign-in, session checks and page navigation."""
 
-from PIL import Image, ImageOps
-from ultralytics import YOLO
+import logging
+import os
+import time
+
+import streamlit as st
+
+st.set_page_config(
+    page_title="Blueberry Detection and Maturity Assessment",
+    page_icon="🫐",
+    layout="wide",
+)
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
-log = logging.getLogger("blueberry")
+log = logging.getLogger("bluebie")
 
-st.set_page_config(
-    page_title="Blueberry Detection and Maturity Assessment",
-    page_icon="🫐",
-    layout="wide"
-)
+from bluebie import auth  # noqa: E402
+from bluebie.db import init_db  # noqa: E402
+from bluebie.ui import APP_ENV, CSS, client_ip, page_header  # noqa: E402
 
-# Folder that contains this script (models/ and users.xlsx live next to it)
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# Sign users out after this many minutes without any interaction
+SESSION_IDLE_MINUTES = int(os.environ.get("SESSION_IDLE_MINUTES", "60"))
 
-# Detection label ids used internally
-LABEL_IDS = {"green": 0, "ripe": 1}
-LABEL_NAMES = {0: "green", 1: "ripe"}
-LABEL_COLORS_BGR = {0: (0, 255, 0), 1: (0, 0, 255)}  # BGR: green, red
+st.markdown(CSS, unsafe_allow_html=True)
+
 
 # ============================================================
-# AUTHENTICATION SETTINGS
+# DATABASE
 # ============================================================
-# Excel file with a column named "users" (one username / email per row).
-# Edit this file any time - changes are picked up at the next sign-in.
-# On the server these are set through environment variables (see .env.example).
-USERS_FILE = os.environ.get("USERS_FILE", os.path.join(BASE_DIR, "users.xlsx"))
-USERS_COLUMN = "users"
-ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "szr0099@auburn.edu")
+@st.cache_resource(show_spinner="Connecting to the database...")
+def _init_database():
+    init_db(retries=5)
+    return True
 
-# ============================================================
-# MODEL PATHS
-# ============================================================
-MODEL_DIR = os.path.join(BASE_DIR, "models")
-YOLO_MODEL_PATH = os.path.join(MODEL_DIR, "best.pt")
 
-# Optional faster CPU model. Create it once with:
-#   from ultralytics import YOLO
-#   YOLO("models/best.pt").export(format="openvino", imgsz=640)
-# If this folder exists it is used automatically.
-YOLO_OPENVINO_DIR = os.path.join(MODEL_DIR, "best_openvino_model")
+try:
+    _init_database()
+except Exception:
+    log.exception("Database initialisation failed")
+    page_header("Service temporarily unavailable")
+    st.error("The database is not reachable right now. Please try again in a few minutes.")
+    st.stop()
 
-# Longest image side (px) used for the on-screen viewer.
-# Display only - the analysis and the downloaded files use full resolution.
-DISPLAY_MAX_SIDE = 1800
-
-# YOLO is run ONCE at this low confidence; the sidebar slider then simply
-# filters the stored detections (instant, no re-inference).
-CONF_FLOOR = 0.05
-
-YOLO_TILE = 640
-YOLO_BATCH = 6
-
-# The image is resized to this fraction of its size (same factor for width
-# and height, so the aspect ratio never changes) BEFORE detection.
-# Set to 1.0 to analyse at full resolution.
-RESIZE_SCALE = 1.0
 
 # ============================================================
-# DEVICE (CPU only)
+# SESSION
 # ============================================================
-DEVICE = torch.device("cpu")
+def sign_out(reason: str | None = None):
+    user = st.session_state.get("current_user")
+    if user is not None and reason is None:
+        auth.record_event("logout", auth.Actor.from_user(user, client_ip()))
+    st.session_state.clear()
+    if reason:
+        st.session_state["signout_reason"] = reason
 
-# CPU threads used by PyTorch. Defaults to all cores; set TORCH_THREADS to
-# leave room for other services on a shared server.
-TORCH_THREADS = int(os.environ.get("TORCH_THREADS", "0")) or (os.cpu_count() or 1)
-torch.set_num_threads(max(1, TORCH_THREADS))
 
-# Refuse absurdly large images (decompression-bomb guard). 150 MP covers any
-# normal camera / drone photo.
-Image.MAX_IMAGE_PIXELS = int(os.environ.get("MAX_IMAGE_PIXELS", 150_000_000))
+def start_session(user):
+    st.session_state.clear()
+    st.session_state["user_id"] = user.id
+    st.session_state["pw_fp"] = auth.password_fingerprint(user)
+    st.session_state["last_seen"] = time.time()
 
-# ============================================================
-# CUSTOM CSS
-# ============================================================
-st.markdown(
+
+def load_session_user():
     """
-    <style>
+    Re-reads the account from the database on every interaction, so role
+    changes, deactivation and password resets take effect immediately.
+    """
 
-    .main-title {
-        font-size: clamp(26px, 5vw, 42px);
-        font-weight: 700;
-        text-align: center;
-        margin-bottom: 5px;
-    }
+    user_id = st.session_state.get("user_id")
+    if not user_id:
+        return None
 
-    .subtitle {
-        text-align: center;
-        font-size: clamp(14px, 2.5vw, 18px);
-        color: #666;
-        margin-bottom: 30px;
-    }
+    if time.time() - st.session_state.get("last_seen", 0) > SESSION_IDLE_MINUTES * 60:
+        sign_out("You were signed out after a period of inactivity.")
+        return None
 
-    /* Always reserve scrollbar space so the layout never jumps sideways */
-    [data-testid="stMain"], section.main {
-        overflow-y: scroll !important;
-        scrollbar-gutter: stable;
-    }
+    user = auth.get_user(user_id)
+    if user is None or not user.is_active:
+        sign_out("Your account is no longer active.")
+        return None
 
-    </style>
-    """,
-    unsafe_allow_html=True
-)
+    if auth.password_fingerprint(user) != st.session_state.get("pw_fp"):
+        sign_out("Your password was changed. Please sign in again.")
+        return None
+
+    st.session_state["last_seen"] = time.time()
+    st.session_state["current_user"] = user
+    return user
+
 
 # ============================================================
-# AUTHENTICATION (username checked against users.xlsx)
+# SIGN-IN AND FORCED PASSWORD CHANGE
 # ============================================================
-def load_allowed_users():
-    """Reads the 'users' column of users.xlsx -> set of lowercase names."""
-
-    df = pd.read_excel(USERS_FILE, engine="openpyxl", dtype=str)
-
-    cols = {str(c).strip().lower(): c for c in df.columns}
-
-    if USERS_COLUMN not in cols:
-        raise ValueError(
-            f"Column '{USERS_COLUMN}' was not found in {os.path.basename(USERS_FILE)}."
-        )
-
-    names = (
-        df[cols[USERS_COLUMN]]
-        .dropna()
-        .astype(str)
-        .str.strip()
-        .str.lower()
-    )
-
-    return set(names[names != ""])
-
-def sign_out():
-    """Callback for the Sign out button: forget the user and the analysis."""
-
-    for _k in ("auth_user", "upload_id", "src_pil", "detection",
-               "zip", "analyzed_id"):
-        st.session_state.pop(_k, None)
-
-def login_gate():
-    """Shows the sign-in page until a valid username is entered."""
-
-    user = st.session_state.get("auth_user")
-
-    if user:
-        return user
-
-    st.markdown(
-        '<div class="main-title">🫐 Blueberry Detection and Maturity Assessment</div>',
-        unsafe_allow_html=True
-    )
-    st.markdown(
-        '<div class="subtitle">Please sign in to continue</div>',
-        unsafe_allow_html=True
-    )
+def login_page():
+    page_header("Please sign in to continue")
 
     _, middle, _ = st.columns([1, 2, 1])
 
     with middle:
+        if reason := st.session_state.pop("signout_reason", None):
+            st.info(reason)
 
         with st.form("login_form"):
-
-            username = st.text_input(
-                "Username (email)",
-                placeholder="Enter your email",
-            )
-
-            submitted = st.form_submit_button("Sign in")
+            email = st.text_input("Email", placeholder="you@example.com", autocomplete="username")
+            password = st.text_input("Password", type="password", autocomplete="current-password")
+            submitted = st.form_submit_button("Sign in", type="primary")
 
         if submitted:
-
-            name = username.strip().lower()
-
             try:
-                allowed = load_allowed_users()
-
-            except FileNotFoundError:
-                st.error(
-                    f"User list not found. Create '{os.path.basename(USERS_FILE)}' "
-                    f"in the same folder as this app."
-                )
-                st.stop()
-
-            except PermissionError:
-                st.error(
-                    f"Cannot read '{os.path.basename(USERS_FILE)}'. "
-                    f"If it is open in Excel, close it and try again."
-                )
-                st.stop()
-
-            except Exception:
-                log.exception("Could not read user list %s", USERS_FILE)
-                st.error("Could not read the user list.")
-                st.stop()
-
-            if name and name in allowed:
-                log.info("Sign-in: %s", name)
-                st.session_state["auth_user"] = name
+                user = auth.authenticate(email, password, ip=client_ip())
+            except auth.AuthError as e:
+                st.error(str(e))
+            else:
+                start_session(user)
                 st.rerun()
 
+        st.caption("Don't have an account or forgot your password? Contact an administrator.")
+
+
+def forced_password_change_page(user):
+    page_header("Choose a new password")
+
+    _, middle, _ = st.columns([1, 2, 1])
+
+    with middle:
+        st.info(
+            "You signed in with a temporary password. Please choose your own password to continue."
+        )
+        with st.form("force_pw_form"):
+            current = st.text_input("Temporary password", type="password", autocomplete="current-password")
+            new = st.text_input(
+                "New password", type="password", autocomplete="new-password",
+                help=f"At least {auth.MIN_PASSWORD_LENGTH} characters, mixing letters with numbers or symbols.",
+            )
+            confirm = st.text_input("Confirm new password", type="password", autocomplete="new-password")
+            submitted = st.form_submit_button("Save password", type="primary")
+
+        if submitted:
+            if new != confirm:
+                st.error("The new passwords do not match.")
             else:
-                log.warning("Denied sign-in attempt: %r", name[:100])
-                st.error(
-                    "Access denied. This username is not authorised. "
-                    f"Please email {ADMIN_EMAIL} to request access."
-                )
+                try:
+                    updated = auth.change_own_password(user.id, current, new, ip=client_ip())
+                except auth.AuthError as e:
+                    st.error(str(e))
+                else:
+                    st.session_state["pw_fp"] = auth.password_fingerprint(updated)
+                    st.rerun()
 
+        st.button("Sign out", on_click=sign_out)
+
+
+# ============================================================
+# ROUTING
+# ============================================================
+user = load_session_user()
+
+if user is None:
+    login_page()
     st.stop()
 
-CURRENT_USER = login_gate()
-
-# Safety net: never continue without a signed-in user
-if not CURRENT_USER:
+if user.must_change_password:
+    forced_password_change_page(user)
     st.stop()
 
-# ============================================================
-# HEADER (only reached by authorised users)
-# ============================================================
-st.markdown(
-    '<div class="main-title">🫐 Blueberry Detection and Maturity Assessment</div>',
-    unsafe_allow_html=True
-)
-st.markdown(
-    '<div class="subtitle">'
-    'AI-based blueberry detection and maturity assessment'
-    '</div>',
-    unsafe_allow_html=True
-)
+pages = {
+    "Analysis": [
+        st.Page("views/analyzer.py", title="Blueberry analysis", icon="🫐", default=True),
+    ],
+    "Account": [
+        st.Page("views/account.py", title="My account", icon="👤", url_path="account"),
+    ],
+}
+
+if user.is_admin:
+    pages["Administration"] = [
+        st.Page("views/admin_users.py", title="Manage users", icon="🛠️", url_path="admin-users"),
+        st.Page("views/admin_activity.py", title="Activity log", icon="📜", url_path="admin-activity"),
+    ]
 
-# ============================================================
-# MODEL LOADER
-# ============================================================
-@st.cache_resource
-def load_yolo_model():
-    """Returns (model, is_openvino)."""
-
-    if os.path.isdir(YOLO_OPENVINO_DIR):
-        return YOLO(YOLO_OPENVINO_DIR, task="detect"), True
-
-    return YOLO(YOLO_MODEL_PATH), False
-
-@st.cache_resource
-def inference_lock():
-    """
-    One process-wide lock shared by all sessions. The model already uses
-    every CPU core, so running two analyses at once only makes both slower
-    (and the shared YOLO object is not guaranteed thread-safe). Other users
-    simply wait their turn.
-    """
-
-    return threading.Lock()
-
-# ============================================================
-# YOLO DETECTION (runs once per image, at a low confidence floor)
-# ============================================================
-def detect_raw(image_bgr, model, is_openvino, tile_size=YOLO_TILE):
-    """
-    Tiles the image, runs YOLO on CPU once at CONF_FLOOR and
-    returns every detection in full-image coordinates:
-
-        {"boxes": (N,4) float32, "scores": (N,), "labels": (N,) int}
-
-    labels: 0 = green (immature), 1 = ripe.
-    The confidence slider filters these arrays afterwards, so moving the
-    slider never needs another model run.
-    """
-
-    h, w = image_bgr.shape[:2]
-
-    padded_w = math.ceil(w / tile_size) * tile_size
-    padded_h = math.ceil(h / tile_size) * tile_size
-
-    padded = cv2.copyMakeBorder(
-        image_bgr,
-        0, padded_h - h,
-        0, padded_w - w,
-        cv2.BORDER_CONSTANT,
-        value=(0, 0, 0)
-    )
-
-    tiles = []
-    positions = []
-
-    for y in range(0, padded_h, tile_size):
-        for x in range(0, padded_w, tile_size):
-            tiles.append(padded[y:y + tile_size, x:x + tile_size])
-            positions.append((x, y))
-
-    all_boxes, all_scores, all_labels = [], [], []
-
-    predict_kwargs = dict(
-        conf=CONF_FLOOR,
-        imgsz=tile_size,
-        verbose=False,
-    )
-
-    if not is_openvino:
-        predict_kwargs.update(device="cpu", batch=YOLO_BATCH, half=False)
-
-    progress = st.progress(0, text="Detecting blueberries...")
-
-    for b in range(0, len(tiles), YOLO_BATCH):
-
-        chunk = tiles[b:b + YOLO_BATCH]
-        chunk_pos = positions[b:b + YOLO_BATCH]
-
-        with torch.inference_mode():
-            results = model.predict(source=chunk, **predict_kwargs)
-
-        for result, (tx, ty) in zip(results, chunk_pos):
-
-            if result.boxes is None or len(result.boxes) == 0:
-                continue
-
-            lab_map = {
-                int(i): LABEL_IDS.get(str(n).lower(), -1)
-                for i, n in result.names.items()
-            }
-
-            xyxy = result.boxes.xyxy.cpu().numpy().astype(np.float32)
-            conf_ = result.boxes.conf.cpu().numpy().astype(np.float32)
-            cls = result.boxes.cls.cpu().numpy().astype(int)
-
-            labels = np.array([lab_map.get(int(c), -1) for c in cls])
-
-            xyxy += np.array([tx, ty, tx, ty], dtype=np.float32)
-
-            # drop unknown classes and boxes lying fully in the padding
-            keep = (labels >= 0) & (xyxy[:, 0] < w) & (xyxy[:, 1] < h)
-
-            if not keep.any():
-                continue
-
-            xyxy = xyxy[keep]
-            xyxy[:, [0, 2]] = np.clip(xyxy[:, [0, 2]], 0, w - 1)
-            xyxy[:, [1, 3]] = np.clip(xyxy[:, [1, 3]], 0, h - 1)
-
-            all_boxes.append(xyxy)
-            all_scores.append(conf_[keep])
-            all_labels.append(labels[keep])
-
-        progress.progress(
-            min(1.0, (b + YOLO_BATCH) / len(tiles)),
-            text=f"Detecting blueberries... "
-                 f"{min(b + YOLO_BATCH, len(tiles))}/{len(tiles)} tiles"
-        )
-
-    progress.empty()
-
-    if all_boxes:
-        return {
-            "boxes": np.concatenate(all_boxes),
-            "scores": np.concatenate(all_scores),
-            "labels": np.concatenate(all_labels),
-        }
-
-    return {
-        "boxes": np.zeros((0, 4), dtype=np.float32),
-        "scores": np.zeros((0,), dtype=np.float32),
-        "labels": np.zeros((0,), dtype=int),
-    }
-
-def filter_dets(raw, conf):
-    """Keep detections with score >= conf (instant)."""
-
-    keep = raw["scores"] >= (conf - 1e-9)
-
-    return raw["boxes"][keep], raw["labels"][keep]
-
-def draw_detections(img_bgr, boxes, labels, factor=1.0):
-    """
-    Draws boxes only (no text labels - the viewer shows a colour legend)
-    on a copy of img_bgr. `factor` rescales box coordinates (used when
-    drawing on the smaller display image). Line width scales with the
-    image so boxes stay visible on big photos.
-    """
-
-    out = img_bgr.copy()
-
-    h, w = out.shape[:2]
-
-    s = max(1.0, max(h, w) / 1500.0)
-    thickness = max(1, int(round(2 * s)))
-
-    for (x1, y1, x2, y2), lab in zip(boxes * factor, labels):
-
-        color = LABEL_COLORS_BGR[int(lab)]
-
-        cv2.rectangle(
-            out,
-            (int(x1), int(y1)),
-            (int(x2), int(y2)),
-            color,
-            thickness
-        )
-
-    return out
-
-# ============================================================
-# DISPLAY HELPERS
-# ============================================================
-def make_display(image_bgr, max_side=DISPLAY_MAX_SIDE):
-    """Downscaled copy for on-screen use. Returns (image, factor)."""
-
-    h, w = image_bgr.shape[:2]
-
-    f = min(1.0, max_side / max(h, w))
-
-    if f >= 1.0:
-        return image_bgr, 1.0
-
-    disp = cv2.resize(
-        image_bgr,
-        (int(w * f), int(h * f)),
-        interpolation=cv2.INTER_AREA
-    )
-
-    return disp, f
-
-def to_b64_jpeg(img_bgr, quality=85):
-
-    ok, buf = cv2.imencode(
-        ".jpg",
-        img_bgr,
-        [cv2.IMWRITE_JPEG_QUALITY, quality]
-    )
-
-    return base64.b64encode(buf.tobytes()).decode("ascii")
-
-
-def build_zip(detection, boxes, labels, conf):
-    """ZIP containing the analysed image and its detection image, same size."""
-
-    annotated = draw_detections(
-        detection["image_bgr"],
-        boxes,
-        labels,
-        1.0
-    )
-
-    ok, buf = cv2.imencode(
-        ".jpg",
-        annotated,
-        [cv2.IMWRITE_JPEG_QUALITY, 95]
-    )
-
-    ok_o, buf_o = cv2.imencode(
-        ".jpg",
-        detection["image_bgr"],
-        [cv2.IMWRITE_JPEG_QUALITY, 95]
-    )
-
-    stem, ext = os.path.splitext(detection["name"])
-
-    zbuf = io.BytesIO()
-
-    # ZIP_STORED: JPEG/PNG data is already compressed, so this is fastest
-    with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_STORED) as zf:
-
-        zf.writestr(f"{stem}_original.jpg", buf_o.tobytes())
-        zf.writestr(f"{stem}_detected_conf{conf:.2f}.jpg", buf.tobytes())
-
-    return zbuf.getvalue()
-
-def pil_to_bgr(pil_img):
-
-    return cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
-
-def resize_for_analysis(image_bgr):
-    """Apply RESIZE_SCALE (aspect ratio preserved)."""
-
-    if RESIZE_SCALE == 1.0:
-        return image_bgr
-
-    h, w = image_bgr.shape[:2]
-
-    new_w = max(1, int(round(w * RESIZE_SCALE)))
-    new_h = max(1, int(round(h * RESIZE_SCALE)))
-
-    return cv2.resize(
-        image_bgr,
-        (new_w, new_h),
-        interpolation=cv2.INTER_AREA
-    )
-
-# ============================================================
-# SLIDER-ZOOM SIDE-BY-SIDE VIEWER (HTML + JS)
-# The zoom slider lives INSIDE the viewer (below the images), so moving it
-# is instant and never reruns the Streamlit app.
-# ============================================================
-VIEWER_TEMPLATE = """
-<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<style>
-  html, body { margin: 0; padding: 0; background: transparent;
-               font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
-               color: #8a8a8a; }
-  .row   { display: flex; gap: 14px; }
-  .panel { flex: 1 1 0; min-width: 0; text-align: center; }
-  .title { font-weight: 700; font-size: 18px; margin: 2px 0 8px; }
-  .clip  { overflow: hidden; margin: 0 auto; line-height: 0;
-           box-shadow: 0 0 0 1px #c8c8c8; border-radius: 4px;
-           touch-action: none; background: #000; cursor: default; }
-  .pan   { transform-origin: 0 0; will-change: transform; }
-  .pan img { display: block; width: 100%; height: 100%;
-             user-select: none; -webkit-user-drag: none; }
-  .legend { margin-top: 10px; text-align: center; font-size: 14px; }
-  .legend span.sw { display: inline-block; width: 14px; height: 14px;
-                    border: 3px solid; box-sizing: border-box;
-                    vertical-align: -2px; margin: 0 6px 0 16px; }
-  .zoombar { margin: 16px auto 0; max-width: 620px; text-align: center;
-             font-size: 15px; }
-  .zoombar input[type=range] { width: 100%; margin: 8px 0 2px; }
-  .zoombar .val { font-weight: 700; }
-</style>
-</head>
-<body>
-  <div class="row">
-    <div class="panel">
-      <div class="title">1. Original Image</div>
-      <div class="clip"><div class="pan"><img src="data:image/jpeg;base64,__ORIG__"></div></div>
-    </div>
-    <div class="panel">
-      <div class="title">2. Detected Blueberries (confidence &ge; __CONF__)</div>
-      <div class="clip"><div class="pan"><img src="data:image/jpeg;base64,__DET__"></div></div>
-    </div>
-  </div>
-  <div class="legend">
-    <span class="sw" style="border-color:#00e000"></span>Immature blueberries
-    <span class="sw" style="border-color:#ff0000"></span>Mature blueberries
-  </div>
-
-  <div class="zoombar">
-    <div>Adjust slide bar to zoom in and out in an image</div>
-    <input id="zoom" type="range" min="1" max="10" step="0.05" value="1">
-    <div>Zoom: <span class="val" id="zval">1.0x</span>
-      &nbsp;(drag an image to move around when zoomed in)</div>
-  </div>
-
-<script>
-(function () {
-  const H = __H__, MAXZ = 10;
-
-  const panels = Array.from(document.querySelectorAll('.panel')).map(el => ({
-    col: el,
-    clip: el.querySelector('.clip'),
-    pan: el.querySelector('.pan'),
-    img: el.querySelector('img'),
-    cw: 1, ch: 1
-  }));
-
-  // shared view state (both images always zoom/pan together).
-  // tx, ty are fractions of the displayed image width/height.
-  let s = 1, tx = 0, ty = 0;
-
-  const slider = document.getElementById('zoom');
-  const zval = document.getElementById('zval');
-
-  function layout() {
-    panels.forEach(p => {
-      const nw = p.img.naturalWidth, nh = p.img.naturalHeight;
-      if (!nw) return;
-      const colW = p.col.clientWidth;
-      const fit = Math.min(colW / nw, H / nh);
-      p.cw = Math.floor(nw * fit);
-      p.ch = Math.floor(nh * fit);
-      p.clip.style.width = p.cw + 'px';
-      p.clip.style.height = p.ch + 'px';
-    });
-    apply();
-  }
-
-  function clampView() {
-    tx = Math.min(0, Math.max(1 - s, tx));
-    ty = Math.min(0, Math.max(1 - s, ty));
-  }
-
-  function apply() {
-    clampView();
-    panels.forEach(p => {
-      p.pan.style.transform =
-        'translate(' + (tx * p.cw) + 'px,' + (ty * p.ch) + 'px) scale(' + s + ')';
-      p.clip.style.cursor = s > 1 ? 'grab' : 'default';
-    });
-    zval.textContent = s.toFixed(1) + 'x';
-  }
-
-  // slider: zoom around the centre of the current view
-  slider.addEventListener('input', () => {
-    const ns = Math.min(MAXZ, Math.max(1, parseFloat(slider.value)));
-    const cx = (0.5 - tx) / s, cy = (0.5 - ty) / s;
-    tx = 0.5 - cx * ns;
-    ty = 0.5 - cy * ns;
-    s = ns;
-    apply();
-  });
-
-  // drag to pan (mouse / touch / pen)
-  let drag = null;
-
-  panels.forEach(p => {
-    p.clip.addEventListener('pointerdown', e => {
-      if (s <= 1) return;
-      drag = { x: e.clientX, y: e.clientY, p: p };
-      p.clip.setPointerCapture(e.pointerId);
-      p.clip.style.cursor = 'grabbing';
-      e.preventDefault();
-    });
-
-    p.clip.addEventListener('pointermove', e => {
-      if (!drag || drag.p !== p) return;
-      tx += (e.clientX - drag.x) / p.cw;
-      ty += (e.clientY - drag.y) / p.ch;
-      drag.x = e.clientX; drag.y = e.clientY;
-      apply();
-    });
-
-    const end = () => { drag = null; apply(); };
-    p.clip.addEventListener('pointerup', end);
-    p.clip.addEventListener('pointercancel', end);
-
-    // double click resets the view
-    p.clip.addEventListener('dblclick', () => {
-      s = 1; tx = 0; ty = 0; slider.value = 1; apply();
-    });
-
-    if (p.img.complete) layout();
-    else p.img.addEventListener('load', layout);
-  });
-
-  window.addEventListener('resize', layout);
-  layout();
-})();
-</script>
-</body>
-</html>
-"""
-
-def render_viewer(orig_b64, det_b64, disp_h, disp_w, conf):
-
-    viewer_h = int(min(720, max(380, 620 * disp_h / disp_w)))
-
-    html = (
-        VIEWER_TEMPLATE
-        .replace("__ORIG__", orig_b64)
-        .replace("__DET__", det_b64)
-        .replace("__CONF__", f"{conf:.2f}")
-        .replace("__H__", str(viewer_h))
-    )
-
-    components.html(html, height=viewer_h + 190, scrolling=False)
-
-# ============================================================
-# SIDEBAR
-# ============================================================
 with st.sidebar:
-
-    st.write(f"Signed in as **{CURRENT_USER}**")
+    if APP_ENV == "staging":
+        st.warning("**STAGING** — test environment. Data here may be reset.")
+    st.write(f"Signed in as **{user.display_name}**")
+    st.caption(f"Role: {user.role}")
     st.button("Sign out", on_click=sign_out)
-
     st.divider()
 
-    st.write("**Deep Learning model trained to detect Blueberries based on maturity:**")
-    st.write("YOLO11l")
-
-    st.divider()
-
-    st.write(f"Inference running on `{DEVICE}`")
-
-    st.subheader("🎚️ Detection settings")
-
-    conf = st.slider(
-        "Adjust detection confidence threshold",
-        min_value=CONF_FLOOR,
-        max_value=0.95,
-        value=0.40,
-        step=0.05,
-        help=(
-            "Only blueberries detected with at least this confidence are "
-            "shown and counted. Lower = more detections (more false "
-            "positives), higher = fewer but surer detections. Changing it "
-            "is instant - the model is not re-run."
-        )
-    )
-
-# ============================================================
-# IMAGE UPLOAD
-# ============================================================
-st.header("📷 Upload Blueberry Image")
-st.write(
-    "Upload an image of a blueberry plant to detect immature and mature "
-    "blueberries."
-)
-
-uploaded_file = st.file_uploader(
-    "Choose an original blueberry plant image",
-    type=["jpg", "jpeg", "png"]
-)
-
-# ============================================================
-# MAIN APPLICATION
-# ============================================================
-if uploaded_file is None:
-
-    for _k in ("upload_id", "src_pil", "detection", "zip", "analyzed_id"):
-        st.session_state.pop(_k, None)
-
-    st.info(
-        "Upload an original blueberry plant image "
-        "to begin the analysis."
-    )
-else:
-
-    upload_id = (
-        getattr(uploaded_file, "file_id", None)
-        or f"{uploaded_file.name}-{uploaded_file.size}"
-    )
-
-    # New upload -> reset everything and decode the image once
-    if st.session_state.get("upload_id") != upload_id:
-
-        st.session_state["upload_id"] = upload_id
-
-        for _k in ("detection", "zip"):
-            st.session_state.pop(_k, None)
-
-        try:
-            pil = Image.open(io.BytesIO(uploaded_file.getvalue()))
-            pil = ImageOps.exif_transpose(pil).convert("RGB")
-            st.session_state["src_pil"] = pil
-        except Image.DecompressionBombError:
-            st.session_state.pop("src_pil", None)
-            st.error("This image is too large to analyse. Please upload a smaller image.")
-        except Exception:
-            log.exception("Could not decode upload %r", uploaded_file.name)
-            st.session_state.pop("src_pil", None)
-            st.error("Could not read uploaded image.")
-
-    src_pil = st.session_state.get("src_pil")
-
-    # --------------------------------------------------------
-    # STAGE 1 (runs ONCE per uploaded image, automatically):
-    # YOLO detection at the confidence floor -> stored raw detections
-    # --------------------------------------------------------
-
-    if src_pil is not None and st.session_state.get("analyzed_id") != upload_id:
-
-        st.session_state["analyzed_id"] = upload_id
-
-        st.session_state["analysis_id"] = (
-            st.session_state.get("analysis_id", 0) + 1
-        )
-        st.session_state.pop("detection", None)
-        st.session_state.pop("zip", None)
-
-        try:
-
-            with st.spinner("Loading AI models..."):
-
-                yolo_model, is_ov = load_yolo_model()
-
-            original_bgr = resize_for_analysis(pil_to_bgr(src_pil))
-
-            lock = inference_lock()
-
-            if not lock.acquire(blocking=False):
-                with st.spinner("Another analysis is running - waiting for your turn..."):
-                    lock.acquire()
-
-            try:
-                with st.spinner(
-                    "Detecting immature and mature blueberries "
-                ):
-
-                    raw = detect_raw(original_bgr, yolo_model, is_ov)
-            finally:
-                lock.release()
-
-            with st.spinner("Preparing viewer..."):
-
-                disp_bgr, disp_factor = make_display(original_bgr)
-
-                orig_b64 = to_b64_jpeg(disp_bgr)
-
-            st.session_state["detection"] = {
-                "name": uploaded_file.name,
-                "image_bgr": original_bgr,   # image used everywhere
-                "disp_bgr": disp_bgr,
-                "disp_factor": disp_factor,
-                "orig_b64": orig_b64,
-                "raw": raw,
-            }
-
-        except Exception:
-
-            log.exception("Analysis failed for %r", uploaded_file.name)
-
-            st.error("An error occurred during image analysis.")
-
-    detection = st.session_state.get("detection")
-
-    if detection is not None:
-
-        st.divider()
-
-        # ----------------------------------------------------
-        # Apply the confidence slider (instant filter + redraw)
-        # ----------------------------------------------------
-
-        boxes, labels = filter_dets(detection["raw"], conf)
-
-        n_green = int((labels == 0).sum())
-        n_ripe = int((labels == 1).sum())
-        n_total = n_green + n_ripe
-
-        disp_annotated = draw_detections(
-            detection["disp_bgr"],
-            boxes,
-            labels,
-            detection["disp_factor"]
-        )
-
-        det_b64 = to_b64_jpeg(disp_annotated)
-
-        # ----------------------------------------------------
-        # Visualization: Original | Detections (side by side)
-        # ----------------------------------------------------
-
-        st.subheader("🔍 Image Analysis")
-
-        st.caption(
-            "Adjust the confidence threshold for the blueberry detection "
-            "model in the sidebar. Use the slide bar below the images to "
-            "zoom in and out."
-        )
-
-        dh, dw = detection["disp_bgr"].shape[:2]
-
-        render_viewer(
-            detection["orig_b64"],
-            det_b64,
-            dh, dw,
-            conf
-        )
-
-        # ----------------------------------------------------
-        # Blueberry detection counts
-        # ----------------------------------------------------
-
-        st.subheader("🫐 Blueberry Detection Count")
-
-        col1, col2, col3 = st.columns(3)
-
-        with col1:
-            st.metric("🟢 Immature Blueberries", n_green)
-
-        with col2:
-            st.metric("🔴 Mature Blueberries", n_ripe)
-
-        with col3:
-            st.metric("🫐 Total Blueberries", n_total)
-
-        # ----------------------------------------------------
-        # Download ZIP (analysed image + detection image)
-        # ----------------------------------------------------
-
-        zip_key = (
-            st.session_state.get("analysis_id", 0),
-            round(float(conf), 2)
-        )
-
-        cached_zip = st.session_state.get("zip")
-
-        if cached_zip is None or cached_zip[0] != zip_key:
-
-            with st.spinner("Preparing download..."):
-
-                zip_bytes = build_zip(detection, boxes, labels, conf)
-
-            st.session_state["zip"] = (zip_key, zip_bytes)
-
-        else:
-
-            zip_bytes = cached_zip[1]
-
-        stem = os.path.splitext(detection["name"])[0]
-
-        st.download_button(
-            "⬇️ Download original + detection images (ZIP)",
-            data=zip_bytes,
-            file_name=f"{stem}_blueberry_detection.zip",
-            mime="application/zip"
-        )
+st.navigation(pages).run()
