@@ -123,7 +123,7 @@ Production example (for staging, use `staging` / `bluebie-staging` / port `8502`
 
 ```bash
 sudo mkdir -p /opt/bluebie-production && sudo chown $USER /opt/bluebie-production
-git clone -b master https://github.com/Ag-CyPhER/BlueBie-Yield-App.git /opt/bluebie-production
+git clone -b master https://github.com/sse-auburn/bluebie.git /opt/bluebie-production
 cd /opt/bluebie-production
 
 cp .env.example .env
