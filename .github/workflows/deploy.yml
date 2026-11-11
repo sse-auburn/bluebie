@@ -1,10 +1,14 @@
 # Auto-deploy after CI passes:
-#   push to `staging` -> staging (testing) server
-#   push to `master`  -> production server
+#   push to `staging` -> staging stack     (/opt/bluebie-staging)
+#   push to `master`  -> production stack  (/opt/bluebie-production)
 #
-# Disabled until you set the repository variable DEPLOY_ENABLED=true and
-# create the GitHub Environments "staging" and "production", each with secrets:
-#   SSH_HOST, SSH_USER, SSH_PRIVATE_KEY, SSH_KNOWN_HOSTS, DEPLOY_PATH
+# Runs on a self-hosted runner on the server (label `bluebie-deploy`). The
+# runner connects out to GitHub, so the server needs no inbound SSH or ports.
+# Setup (see README, "Auto-deploy"):
+#   - runner installed as the `deploy` user, which owns both stack folders
+#   - GitHub Environments "staging" and "production", each with the
+#     variable DEPLOY_PATH
+#   - repository variable DEPLOY_ENABLED=true
 # Add "Required reviewers" to the production environment to approve each release.
 
 name: Deploy
@@ -24,28 +28,46 @@ jobs:
       vars.DEPLOY_ENABLED == 'true' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, bluebie-deploy]
     environment: ${{ github.event.workflow_run.head_branch == 'master' && 'production' || 'staging' }}
     concurrency:
       group: deploy-${{ github.event.workflow_run.head_branch }}
       cancel-in-progress: false
+    timeout-minutes: 30
     steps:
-      - name: Configure SSH
+      - name: Pull and restart the stack
         env:
-          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
-        run: |
-          mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_deploy && chmod 600 ~/.ssh/id_deploy
-          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
-
-      - name: Pull and restart on the server
-        env:
-          SSH_HOST: ${{ secrets.SSH_HOST }}
-          SSH_USER: ${{ secrets.SSH_USER }}
-          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
           SHA: ${{ github.event.workflow_run.head_sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          ssh -i ~/.ssh/id_deploy "$SSH_USER@$SSH_HOST" \
-            "set -e; cd '$DEPLOY_PATH'; git fetch --quiet origin '$BRANCH'; git checkout --quiet '$BRANCH'; git merge --ff-only --quiet '$SHA'; docker compose up -d --build --wait --wait-timeout 300; docker image prune -f >/dev/null; git log -1 --oneline"
+          set -euo pipefail
+          test -n "$DEPLOY_PATH" || { echo "DEPLOY_PATH is not set for this environment"; exit 1; }
+          cd "$DEPLOY_PATH"
+          # The repo is private: authenticate this one fetch with the job token
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $AUTH" \
+            fetch --quiet origin "$BRANCH"
+          git checkout --quiet "$BRANCH"
+          git merge --ff-only --quiet "$SHA"
+          docker compose up -d --build --wait --wait-timeout 600
+          docker image prune -f >/dev/null
+          git log -1 --oneline
+
+      - name: Health check
+        env:
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+        run: |
+          set -euo pipefail
+          cd "$DEPLOY_PATH"
+          PORT=$(grep -E '^APP_PORT=' .env | cut -d= -f2)
+          curl -fsS --retry 10 --retry-delay 3 --retry-all-errors "http://127.0.0.1:${PORT:-8501}/_stcore/health"
+          echo
+
+      - name: Logs on failure
+        if: failure()
+        env:
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+        run: cd "$DEPLOY_PATH" && docker compose logs --tail=200 app
