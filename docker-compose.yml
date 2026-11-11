@@ -1,0 +1,26 @@
+services:
+  app:
+    build: .
+    image: bluebie-yield-app:latest
+    container_name: bluebie-yield-app
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      USERS_FILE: /data/users.xlsx
+    volumes:
+      # The user list lives on the server, outside git and outside the image.
+      # Edit ./data/users.xlsx on the server; changes apply at the next sign-in.
+      - ./data:/data:ro
+    ports:
+      # Bound to localhost only: the public entry point is the reverse proxy
+      # (nginx) in front of it, which handles HTTPS.
+      - "127.0.0.1:${APP_PORT:-8501}:8501"
+    deploy:
+      resources:
+        limits:
+          memory: ${MEMORY_LIMIT:-6g}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
