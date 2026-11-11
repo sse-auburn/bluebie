@@ -1,15 +1,19 @@
+# Updates land on `staging` first, then reach `master` through the normal promotion PR.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
+    target-branch: staging
     schedule:
       interval: monthly
   - package-ecosystem: docker
     directory: /
+    target-branch: staging
     schedule:
       interval: monthly
   - package-ecosystem: pip
     directory: /
+    target-branch: staging
     schedule:
       interval: monthly
     ignore:
