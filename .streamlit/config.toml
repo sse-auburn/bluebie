@@ -1,7 +1,7 @@
 [server]
 headless = true
 port = 8501
-# Max upload size in MB (phone/drone photos are usually < 30 MB)
+# Max upload size in MB per file (phone/drone photos are usually < 30 MB)
 maxUploadSize = 50
 enableXsrfProtection = true
 fileWatcherType = "none"
@@ -18,3 +18,35 @@ toolbarMode = "minimal"
 
 [logger]
 level = "info"
+
+# ---------------------------------------------------------------- brand theme
+# Blueberry blue. To rebrand: change primaryColor here and replace the files in
+# assets/ (logo.svg, icon.svg, icon.png).
+[theme]
+font = "sans-serif"
+baseRadius = "0.6rem"
+showSidebarBorder = true
+
+[theme.light]
+primaryColor = "#3b5bdb"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f3f5fb"
+textColor = "#1c2033"
+borderColor = "#e1e5f2"
+linkColor = "#3350c4"
+chartCategoricalColors = ["#2a78d6"]
+
+[theme.light.sidebar]
+backgroundColor = "#f3f5fb"
+
+[theme.dark]
+primaryColor = "#4d6be0"   # white button text 4.7:1 (WCAG AA)
+backgroundColor = "#0f121a"
+secondaryBackgroundColor = "#1a1f2c"
+textColor = "#e8eaf2"
+borderColor = "#2a3142"
+linkColor = "#93a7f4"
+chartCategoricalColors = ["#3987e5"]
+
+[theme.dark.sidebar]
+backgroundColor = "#141824"

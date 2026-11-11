@@ -3,14 +3,14 @@
 import pandas as pd
 import streamlit as st
 
-from bluebie import auth
+from bluebie import auth, sessions
 from bluebie.db import ROLES, utcnow
-from bluebie.ui import current_actor, fmt_dt, require_admin
+from bluebie.ui import current_actor, fmt_dt, page_header, require_admin
 
 admin = require_admin()
 actor = current_actor()
 
-st.title("🛠️ Manage users")
+page_header("Manage users", "Create accounts, change roles, reset passwords and unlock users.")
 
 
 def show_temp_password(email: str, password: str):
@@ -33,6 +33,7 @@ def flash(msg: str):
 
 
 users = auth.list_users()
+session_counts = sessions.active_session_counts()
 now = utcnow()
 
 
@@ -103,6 +104,7 @@ with tab_list:
             "Role": u.role,
             "Status": status(u),
             "Last sign-in": fmt_dt(u.last_login_at),
+            "Sessions": session_counts.get(u.id, 0),
             "Created": fmt_dt(u.created_at),
         } for u in shown]),
         hide_index=True,
@@ -143,7 +145,7 @@ with tab_list:
             flash("Changes saved.")
             st.rerun()
 
-    a1, a2, a3 = st.columns(3)
+    a1, a2, a3, a4 = st.columns(4)
 
     with a1:
         st.markdown("**Reset password**")
@@ -169,6 +171,16 @@ with tab_list:
             st.rerun()
 
     with a3:
+        st.markdown("**Sign out everywhere**")
+        n_sess = session_counts.get(u.id, 0)
+        st.caption(f"{n_sess} saved browser session(s).")
+        if st.button("End sessions", key=f"endsess_{u.id}", disabled=is_self or n_sess == 0):
+            removed = sessions.revoke_all(u.id)
+            auth.record_event("sessions_revoked", actor, u.email, f"{removed} session(s) by admin")
+            flash(f"Signed {u.email} out of {removed} session(s).")
+            st.rerun()
+
+    with a4:
         st.markdown("**Delete**")
         st.caption("Permanent. Prefer deactivating to keep the account history.")
         confirm = st.checkbox(f"I want to delete {u.email}", key=f"del_confirm_{u.id}", disabled=is_self)

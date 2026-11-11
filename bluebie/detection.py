@@ -11,7 +11,6 @@ import zipfile
 
 import cv2
 import numpy as np
-import streamlit as st
 import torch
 from PIL import Image
 from ultralytics import YOLO
@@ -29,10 +28,10 @@ LABEL_COLORS_BGR = {0: (0, 255, 0), 1: (0, 0, 255)}  # BGR: green, red
 MODEL_DIR = os.path.join(BASE_DIR, "models")
 YOLO_MODEL_PATH = os.path.join(MODEL_DIR, "best.pt")
 
-# Optional faster CPU model. Create it once with:
-#   from ultralytics import YOLO
-#   YOLO("models/best.pt").export(format="openvino", imgsz=640)
-# If this folder exists it is used automatically.
+# Faster CPU model (~2x, identical detections). The Docker build creates it with:
+#   YOLO("models/best.pt").export(format="openvino", imgsz=640, dynamic=True, batch=6)
+# (dynamic batch is required: tiles are sent 6 at a time.) Used automatically if
+# present; set USE_OPENVINO=false to force PyTorch.
 YOLO_OPENVINO_DIR = os.path.join(MODEL_DIR, "best_openvino_model")
 
 # Longest image side (px) used for the on-screen viewer.
@@ -67,19 +66,57 @@ Image.MAX_IMAGE_PIXELS = int(os.environ.get("MAX_IMAGE_PIXELS", 150_000_000))
 
 
 # ============================================================
-# MODEL LOADER
+# MODEL LOADER (one model per server process, shared by all sessions)
 # ============================================================
-@st.cache_resource
+_model = None
+_model_is_openvino = False
+_model_guard = threading.Lock()
+_inference_lock = threading.Lock()
+_ready = threading.Event()
+
+
 def load_yolo_model():
-    """Returns (model, is_openvino)."""
+    """Returns (model, is_openvino). Loaded once; thread-safe."""
 
-    if os.path.isdir(YOLO_OPENVINO_DIR):
-        return YOLO(YOLO_OPENVINO_DIR, task="detect"), True
+    global _model, _model_is_openvino
 
-    return YOLO(YOLO_MODEL_PATH), False
+    with _model_guard:
+        if _model is None:
+            use_ov = os.environ.get("USE_OPENVINO", "auto").lower() != "false"
+            if use_ov and os.path.isdir(YOLO_OPENVINO_DIR):
+                _model, _model_is_openvino = YOLO(YOLO_OPENVINO_DIR, task="detect"), True
+            else:
+                _model, _model_is_openvino = YOLO(YOLO_MODEL_PATH), False
+        return _model, _model_is_openvino
 
 
-@st.cache_resource
+def model_backend() -> str:
+    if not _ready.is_set():
+        return "loading"
+    return "OpenVINO" if _model_is_openvino else "PyTorch"
+
+
+def warm_up() -> None:
+    """Load the model and run one dummy tile so the first real user does not wait."""
+
+    model, is_ov = load_yolo_model()
+    with _inference_lock:
+        detect_raw(np.zeros((YOLO_TILE, YOLO_TILE, 3), np.uint8), model, is_ov)
+    _ready.set()
+
+
+def start_warm_up() -> None:
+    """Idempotent background warm-up (called at server start)."""
+
+    if not getattr(start_warm_up, "_started", False):
+        start_warm_up._started = True
+        threading.Thread(target=warm_up, name="model-warmup", daemon=True).start()
+
+
+def model_ready() -> bool:
+    return _ready.is_set()
+
+
 def inference_lock():
     """
     One process-wide lock shared by all sessions. The model already uses
@@ -88,13 +125,13 @@ def inference_lock():
     simply wait their turn.
     """
 
-    return threading.Lock()
+    return _inference_lock
 
 
 # ============================================================
 # YOLO DETECTION (runs once per image, at a low confidence floor)
 # ============================================================
-def detect_raw(image_bgr, model, is_openvino, tile_size=YOLO_TILE):
+def detect_raw(image_bgr, model, is_openvino, tile_size=YOLO_TILE, progress=None):
     """
     Tiles the image, runs YOLO on CPU once at CONF_FLOOR and
     returns every detection in full-image coordinates:
@@ -138,7 +175,9 @@ def detect_raw(image_bgr, model, is_openvino, tile_size=YOLO_TILE):
     if not is_openvino:
         predict_kwargs.update(device="cpu", batch=YOLO_BATCH, half=False)
 
-    progress = st.progress(0, text="Detecting blueberries...")
+    # progress(fraction, text) is optional so warm-up can run without the UI
+    report = progress or (lambda frac, text: None)
+    report(0.0, "Detecting blueberries...")
 
     for b in range(0, len(tiles), YOLO_BATCH):
 
@@ -180,13 +219,11 @@ def detect_raw(image_bgr, model, is_openvino, tile_size=YOLO_TILE):
             all_scores.append(conf_[keep])
             all_labels.append(labels[keep])
 
-        progress.progress(
+        report(
             min(1.0, (b + YOLO_BATCH) / len(tiles)),
-            text=f"Detecting blueberries... "
-                 f"{min(b + YOLO_BATCH, len(tiles))}/{len(tiles)} tiles"
+            f"Detecting blueberries... "
+            f"{min(b + YOLO_BATCH, len(tiles))}/{len(tiles)} tiles"
         )
-
-    progress.empty()
 
     if all_boxes:
         return {
@@ -329,3 +366,28 @@ def resize_for_analysis(image_bgr):
         (new_w, new_h),
         interpolation=cv2.INTER_AREA
     )
+
+
+# ============================================================
+# UPLOADS AND PREVIEWS
+# ============================================================
+def decode_upload(data: bytes):
+    """Uploaded file bytes -> BGR array at analysis size (EXIF rotation applied)."""
+
+    from PIL import ImageOps
+
+    pil = Image.open(io.BytesIO(data))
+    pil = ImageOps.exif_transpose(pil).convert("RGB")
+    return resize_for_analysis(pil_to_bgr(pil))
+
+
+def encode_preview(image_bgr, max_side=720, quality=80):
+    """Small un-annotated JPEG kept in the history. Returns (bytes, scale)."""
+
+    small, f = make_display(image_bgr, max_side)
+    ok, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    return buf.tobytes(), f
+
+
+def decode_jpeg(data: bytes):
+    return cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)

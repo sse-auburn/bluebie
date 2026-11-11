@@ -13,3 +13,9 @@ SQLAlchemy==2.1.8
 PyMySQL==1.2.4
 cryptography==50.0.2
 argon2-cffi==25.1.0
+
+# ~2x faster CPU inference (model exported at image build time)
+openvino==2026.4.1
+
+# Optional error reporting (active only when SENTRY_DSN is set)
+sentry-sdk==2.74.0

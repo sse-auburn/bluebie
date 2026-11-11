@@ -1,266 +1,230 @@
-"""Blueberry analysis page (upload -> detect -> view, count, download)."""
+"""Analyze one or many images: detect -> view, count, export. Every result is saved to the history."""
 
 import io
 import logging
 import os
 import time
+import zipfile
 
+import cv2
+import pandas as pd
 import streamlit as st
-from PIL import Image, ImageOps
+from PIL import Image
 
-from bluebie import auth
+from bluebie import analyses
 from bluebie.detection import (
-    CONF_FLOOR, DEVICE, build_zip, detect_raw, draw_detections, filter_dets,
-    inference_lock, load_yolo_model, make_display, pil_to_bgr,
-    resize_for_analysis, to_b64_jpeg,
+    CONF_FLOOR, decode_upload, detect_raw, draw_detections, encode_preview,
+    filter_dets, inference_lock, load_yolo_model, make_display, model_backend,
+    to_b64_jpeg,
 )
 from bluebie.ui import current_actor, page_header
 from bluebie.viewer import render_viewer
 
 log = logging.getLogger("bluebie.analyzer")
 
-page_header("AI-based blueberry detection and maturity assessment")
+MAX_FILES = int(os.environ.get("MAX_BATCH_FILES", "20"))
+
+page_header("Analyze images", "Upload photos of blueberry plants to count immature and mature berries.")
 
 # ============================================================
 # SIDEBAR
 # ============================================================
 with st.sidebar:
-
-    st.write("**Deep Learning model trained to detect Blueberries based on maturity:**")
-    st.write("YOLO11l")
-
-    st.divider()
-
-    st.write(f"Inference running on `{DEVICE}`")
-
     st.subheader("🎚️ Detection settings")
-
     conf = st.slider(
-        "Adjust detection confidence threshold",
-        min_value=CONF_FLOOR,
-        max_value=0.95,
-        value=0.40,
-        step=0.05,
+        "Confidence threshold",
+        min_value=CONF_FLOOR, max_value=0.95, value=analyses.DEFAULT_CONF, step=0.05,
         help=(
-            "Only blueberries detected with at least this confidence are "
-            "shown and counted. Lower = more detections (more false "
-            "positives), higher = fewer but surer detections. Changing it "
-            "is instant - the model is not re-run."
-        )
+            "Only berries detected with at least this confidence are shown and counted. "
+            "Lower = more detections (more false positives), higher = fewer but surer. "
+            "Changing it is instant - the model is not re-run."
+        ),
     )
+    st.caption(f"Model: YOLO11l · {model_backend()} on CPU")
 
 # ============================================================
-# IMAGE UPLOAD
+# UPLOAD
 # ============================================================
-st.header("📷 Upload Blueberry Image")
-st.write(
-    "Upload an image of a blueberry plant to detect immature and mature "
-    "blueberries."
+uploaded = st.file_uploader(
+    f"Choose up to {MAX_FILES} images (JPG or PNG)",
+    type=["jpg", "jpeg", "png"],
+    accept_multiple_files=True,
 )
 
-uploaded_file = st.file_uploader(
-    "Choose an original blueberry plant image",
-    type=["jpg", "jpeg", "png"]
-)
+if len(uploaded) > MAX_FILES:
+    st.warning(f"Only the first {MAX_FILES} images are analysed at a time.")
+    uploaded = uploaded[:MAX_FILES]
+
+
+def file_key(f):
+    return getattr(f, "file_id", None) or f"{f.name}-{f.size}"
+
+
+files = {file_key(f): f for f in uploaded}
+
+# results: file key -> dict (kept in this browser session only; history is in the DB)
+results = st.session_state.setdefault("results", {})
+for k in list(results):
+    if k not in files:
+        del results[k]
+
+if not files:
+    st.info("Upload one or more blueberry plant photos to begin. "
+            "Results are saved to **History** automatically.")
+    st.stop()
 
 # ============================================================
-# MAIN APPLICATION
+# ANALYSE NEW FILES (once per file)
 # ============================================================
-if uploaded_file is None:
+pending = [(k, f) for k, f in files.items() if k not in results]
 
-    for _k in ("upload_id", "src_pil", "detection", "zip", "analyzed_id"):
-        st.session_state.pop(_k, None)
+if pending:
+    overall = st.progress(0.0, text="Starting...") if len(pending) > 1 else None
+    tile_bar = st.progress(0.0, text="Preparing...")
+    model, is_ov = load_yolo_model()
+    actor = current_actor()
 
-    st.info(
-        "Upload an original blueberry plant image "
-        "to begin the analysis."
-    )
-else:
-
-    upload_id = (
-        getattr(uploaded_file, "file_id", None)
-        or f"{uploaded_file.name}-{uploaded_file.size}"
-    )
-
-    # New upload -> reset everything and decode the image once
-    if st.session_state.get("upload_id") != upload_id:
-
-        st.session_state["upload_id"] = upload_id
-
-        for _k in ("detection", "zip"):
-            st.session_state.pop(_k, None)
-
+    for i, (key, f) in enumerate(pending):
+        if overall:
+            overall.progress(i / len(pending), text=f"Image {i + 1} of {len(pending)}: {f.name}")
         try:
-            pil = Image.open(io.BytesIO(uploaded_file.getvalue()))
-            pil = ImageOps.exif_transpose(pil).convert("RGB")
-            st.session_state["src_pil"] = pil
+            image_bgr = decode_upload(f.getvalue())
         except Image.DecompressionBombError:
-            st.session_state.pop("src_pil", None)
-            st.error("This image is too large to analyse. Please upload a smaller image.")
+            results[key] = {"name": f.name, "error": "too large to analyse - please upload a smaller image"}
+            continue
         except Exception:
-            log.exception("Could not decode upload %r", uploaded_file.name)
-            st.session_state.pop("src_pil", None)
-            st.error("Could not read uploaded image.")
+            log.exception("Could not decode upload %r", f.name)
+            results[key] = {"name": f.name, "error": "could not be read as an image"}
+            continue
 
-    src_pil = st.session_state.get("src_pil")
-
-    # --------------------------------------------------------
-    # STAGE 1 (runs ONCE per uploaded image, automatically):
-    # YOLO detection at the confidence floor -> stored raw detections
-    # --------------------------------------------------------
-
-    if src_pil is not None and st.session_state.get("analyzed_id") != upload_id:
-
-        st.session_state["analyzed_id"] = upload_id
-
-        st.session_state["analysis_id"] = (
-            st.session_state.get("analysis_id", 0) + 1
-        )
-        st.session_state.pop("detection", None)
-        st.session_state.pop("zip", None)
-
+        lock = inference_lock()
+        if not lock.acquire(blocking=False):
+            tile_bar.progress(0.0, text="Another analysis is running - waiting for your turn...")
+            lock.acquire()
+        started = time.time()
         try:
-
-            with st.spinner("Loading AI models..."):
-
-                yolo_model, is_ov = load_yolo_model()
-
-            original_bgr = resize_for_analysis(pil_to_bgr(src_pil))
-
-            lock = inference_lock()
-
-            if not lock.acquire(blocking=False):
-                with st.spinner("Another analysis is running - waiting for your turn..."):
-                    lock.acquire()
-
-            started = time.time()
-            try:
-                with st.spinner(
-                    "Detecting immature and mature blueberries "
-                ):
-
-                    raw = detect_raw(original_bgr, yolo_model, is_ov)
-            finally:
-                lock.release()
-
-            h, w = original_bgr.shape[:2]
-            auth.record_event(
-                "analysis", current_actor(), uploaded_file.name,
-                f"{w}x{h}px, {len(raw['scores'])} raw detections, {time.time() - started:.1f}s",
-            )
-
-            with st.spinner("Preparing viewer..."):
-
-                disp_bgr, disp_factor = make_display(original_bgr)
-
-                orig_b64 = to_b64_jpeg(disp_bgr)
-
-            st.session_state["detection"] = {
-                "name": uploaded_file.name,
-                "image_bgr": original_bgr,   # image used everywhere
-                "disp_bgr": disp_bgr,
-                "disp_factor": disp_factor,
-                "orig_b64": orig_b64,
-                "raw": raw,
-            }
-
+            raw = detect_raw(image_bgr, model, is_ov,
+                             progress=lambda frac, text: tile_bar.progress(frac, text=text))
         except Exception:
+            log.exception("Analysis failed for %r", f.name)
+            results[key] = {"name": f.name, "error": "analysis failed"}
+            continue
+        finally:
+            lock.release()
+        seconds = time.time() - started
 
-            log.exception("Analysis failed for %r", uploaded_file.name)
+        h, w = image_bgr.shape[:2]
+        disp_bgr, disp_factor = make_display(image_bgr)
+        preview, preview_scale = encode_preview(image_bgr)
+        try:
+            analysis_id = analyses.save(actor, f.name, w, h, seconds, raw, preview, preview_scale)
+        except Exception:
+            log.exception("Could not save analysis for %r", f.name)
+            analysis_id = None
 
-            st.error("An error occurred during image analysis.")
+        results[key] = {
+            "name": f.name,
+            "width": w,
+            "height": h,
+            "raw": raw,
+            "disp_bgr": disp_bgr,
+            "disp_factor": disp_factor,
+            "orig_b64": to_b64_jpeg(disp_bgr),
+            "analysis_id": analysis_id,
+        }
 
-    detection = st.session_state.get("detection")
+    if overall:
+        overall.empty()
+    tile_bar.empty()
 
-    if detection is not None:
+ok = [(k, results[k]) for k in files if k in results and "error" not in results[k]]
+failed = [results[k] for k in files if k in results and "error" in results[k]]
 
-        st.divider()
+for r in failed:
+    st.warning(f"**{r['name']}** {r['error']}.")
 
-        # ----------------------------------------------------
-        # Apply the confidence slider (instant filter + redraw)
-        # ----------------------------------------------------
+if not ok:
+    st.stop()
 
-        boxes, labels = filter_dets(detection["raw"], conf)
+if any(r.get("analysis_id") is None for _, r in ok):
+    st.caption("⚠️ Some results could not be saved to your history.")
 
-        n_green = int((labels == 0).sum())
-        n_ripe = int((labels == 1).sum())
-        n_total = n_green + n_ripe
 
-        disp_annotated = draw_detections(
-            detection["disp_bgr"],
-            boxes,
-            labels,
-            detection["disp_factor"]
-        )
+# ============================================================
+# COUNTS
+# ============================================================
+def counts(r):
+    _, labels = filter_dets(r["raw"], conf)
+    g, m = int((labels == 0).sum()), int((labels == 1).sum())
+    return g, m
 
-        det_b64 = to_b64_jpeg(disp_annotated)
 
-        # ----------------------------------------------------
-        # Visualization: Original | Detections (side by side)
-        # ----------------------------------------------------
+table = pd.DataFrame(
+    [{"Image": r["name"], "Immature": g, "Mature": m, "Total": g + m}
+     for _, r in ok for g, m in [counts(r)]]
+)
 
-        st.subheader("🔍 Image Analysis")
+st.divider()
+st.subheader(f"🫐 Blueberry count · confidence ≥ {conf:.2f}")
 
-        st.caption(
-            "Adjust the confidence threshold for the blueberry detection "
-            "model in the sidebar. Use the slide bar below the images to "
-            "zoom in and out."
-        )
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Images", len(ok))
+c2.metric("🟢 Immature", int(table["Immature"].sum()))
+c3.metric("🔴 Mature", int(table["Mature"].sum()))
+c4.metric("Total berries", int(table["Total"].sum()))
 
-        dh, dw = detection["disp_bgr"].shape[:2]
+if len(ok) > 1:
+    st.dataframe(table, hide_index=True, width="stretch")
 
-        render_viewer(
-            detection["orig_b64"],
-            det_b64,
-            dh, dw,
-            conf
-        )
 
-        # ----------------------------------------------------
-        # Blueberry detection counts
-        # ----------------------------------------------------
+# ============================================================
+# DOWNLOADS (built only when clicked)
+# ============================================================
+def build_zip() -> bytes:
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("counts.csv", table.assign(Confidence=round(conf, 2)).to_csv(index=False))
+        for key, r in ok:
+            stem = os.path.splitext(r["name"])[0]
+            full = decode_upload(files[key].getvalue())   # full resolution, re-read from the upload
+            boxes, labels = filter_dets(r["raw"], conf)
+            annotated = draw_detections(full, boxes, labels, 1.0)
+            ok_a, buf = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            zf.writestr(f"{stem}_detected_conf{conf:.2f}.jpg", buf.tobytes(), zipfile.ZIP_STORED)
+            if len(ok) == 1:
+                ok_o, buf_o = cv2.imencode(".jpg", full, [cv2.IMWRITE_JPEG_QUALITY, 92])
+                zf.writestr(f"{stem}_original.jpg", buf_o.tobytes(), zipfile.ZIP_STORED)
+    return zbuf.getvalue()
 
-        st.subheader("🫐 Blueberry Detection Count")
 
-        col1, col2, col3 = st.columns(3)
+stamp = time.strftime("%Y%m%d-%H%M")
+d1, d2, _ = st.columns([1, 1, 2])
+d1.download_button(
+    "⬇️ Counts (CSV)", table.assign(Confidence=round(conf, 2)).to_csv(index=False).encode("utf-8"),
+    file_name=f"blueberry_counts_{stamp}.csv", mime="text/csv", width="stretch",
+)
+d2.download_button(
+    "⬇️ Annotated images (ZIP)", build_zip,
+    file_name=f"blueberry_detection_{stamp}.zip", mime="application/zip", width="stretch",
+    help="Full-resolution images with detection boxes, plus counts.csv.",
+)
 
-        with col1:
-            st.metric("🟢 Immature Blueberries", n_green)
+# ============================================================
+# VIEWER
+# ============================================================
+st.divider()
+st.subheader("🔍 Image viewer")
 
-        with col2:
-            st.metric("🔴 Mature Blueberries", n_ripe)
+if len(ok) > 1:
+    names = {k: f"{r['name']}" for k, r in ok}
+    sel = st.selectbox("Image", list(names), format_func=names.get)
+    r = results[sel]
+else:
+    r = ok[0][1]
 
-        with col3:
-            st.metric("🫐 Total Blueberries", n_total)
+boxes, labels = filter_dets(r["raw"], conf)
+disp_annotated = draw_detections(r["disp_bgr"], boxes, labels, r["disp_factor"])
+dh, dw = r["disp_bgr"].shape[:2]
 
-        # ----------------------------------------------------
-        # Download ZIP (analysed image + detection image)
-        # ----------------------------------------------------
-
-        zip_key = (
-            st.session_state.get("analysis_id", 0),
-            round(float(conf), 2)
-        )
-
-        cached_zip = st.session_state.get("zip")
-
-        if cached_zip is None or cached_zip[0] != zip_key:
-
-            with st.spinner("Preparing download..."):
-
-                zip_bytes = build_zip(detection, boxes, labels, conf)
-
-            st.session_state["zip"] = (zip_key, zip_bytes)
-
-        else:
-
-            zip_bytes = cached_zip[1]
-
-        stem = os.path.splitext(detection["name"])[0]
-
-        st.download_button(
-            "⬇️ Download original + detection images (ZIP)",
-            data=zip_bytes,
-            file_name=f"{stem}_blueberry_detection.zip",
-            mime="application/zip"
-        )
+st.caption("Use the slider below the images to zoom; drag to pan; double-click to reset.")
+render_viewer(r["orig_b64"], to_b64_jpeg(disp_annotated), dh, dw, conf)

@@ -4,11 +4,11 @@ import pandas as pd
 import streamlit as st
 
 from bluebie import auth
-from bluebie.ui import fmt_dt, require_admin
+from bluebie.ui import fmt_dt, page_header, require_admin
 
 require_admin()
 
-st.title("📜 Activity log")
+page_header("Activity log", "Sign-ins, analyses and account changes.")
 
 c1, c2, c3 = st.columns([2, 2, 1])
 action = c1.selectbox("Action", ["(all)"] + auth.activity_actions())
