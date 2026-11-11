@@ -46,19 +46,22 @@ tests/                      Unit tests for the auth rules
 
 ---
 
-## Environments and branches
+## Branches and environments
 
-| Branch | Environment | Who uses it |
+| Branch | Runs on | What it is |
 |---|---|---|
-| `staging` | Testing server | You, to try every change first |
-| `master` | Production server | Real users |
+| **`staging`** | Testing server | Changes are merged here first and checked on the testing server. |
+| **`master`** | Production server | What real users use. Only receives tested changes from `staging` (or urgent hotfixes). |
 
-**Workflow**
-1. Create a feature branch from `staging`, then open a PR into `staging`. CI must pass.
-2. Merge. If auto-deploy is on, the staging server updates automatically; otherwise deploy it by hand. Test on staging.
-3. Open a PR from `staging` into `master`. Merge it to release to production.
+**How changes flow**
+1. Create a work branch from `staging` (e.g. `feature/export-csv`).
+2. Open a pull request into `staging`. CI must pass. Use **Squash and merge**.
+3. Check the change on the testing server.
+4. To release, open a PR from `staging` into `master`. Merge it with **Create a merge commit**.
 
-Each environment has its own database, so staging test accounts never touch production data.
+Nobody pushes directly to `staging` or `master`. Each environment has its own database, so test accounts on staging never touch production data.
+
+👉 **Read [CONTRIBUTING.md](CONTRIBUTING.md) before you start.** It has step-by-step commands for features, releases, hotfixes, rollbacks, database changes and Dependabot PRs.
 
 ---
 
