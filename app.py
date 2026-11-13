@@ -118,8 +118,9 @@ def login_page():
             else:
                 start_session(user)
                 st.rerun()
-                
+
         st.caption("Don't have an account or forgot your password? Contact Dr. Sushan Ru at szr0098@auburn.edu")
+
 
 def forced_password_change_page(user):
     page_header("Choose a new password")
