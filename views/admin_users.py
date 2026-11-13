@@ -57,16 +57,16 @@ with tab_create:
         new_email = c1.text_input("Email *")
         new_name = c2.text_input("Full name")
         new_role = c1.selectbox("Role", ROLES, help="Admins can manage all accounts and see the activity log.")
-        pw_mode = c2.radio("Password", ["Generate a temporary password", "Set a password"])
-        manual_pw = st.text_input(
-            "Password (only if 'Set a password' is selected)", type="password",
+        manual_pw = c2.text_input(
+            "Password (leave blank to generate a temporary one)", type="password",
             help=f"At least {auth.MIN_PASSWORD_LENGTH} characters, mixing letters with numbers or symbols.",
         )
         must_change = st.checkbox("Require password change at first sign-in", value=True)
         create = st.form_submit_button("Create account", type="primary")
 
     if create:
-        generated = pw_mode.startswith("Generate")
+        # A typed password is always used; only a blank field generates one.
+        generated = not manual_pw
         password = auth.generate_temp_password() if generated else manual_pw
         try:
             auth.create_user(actor, new_email, password, role=new_role, full_name=new_name,
