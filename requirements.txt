@@ -2,7 +2,7 @@ streamlit==1.65.0
 torch==2.14.0
 torchvision==0.29.0
 ultralytics==8.4.164
-opencv-python-headless==5.0.0.93
+opencv-python-headless==5.1.0.95
 numpy==2.5.3
 pandas==3.0.6
 openpyxl>=3.1
